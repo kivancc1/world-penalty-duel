@@ -2110,6 +2110,7 @@
           const kmh = Math.round(Math.hypot(b.vx, b.vy, b.vz) * 7.8);
           if (kmh > STATE.matchStats.maxSpeedKmh) STATE.matchStats.maxSpeedKmh = kmh;
           if (kmh > STATE.storage.stats.maxSpeedKmh) STATE.storage.stats.maxSpeedKmh = kmh;
+        },
         diveKeeper(wx, wy, fromRemote = false) {
           if (STATE.isPvP && !fromRemote && STATE.role === 'keeper') {
             SUPABASE_SERVICE.sendRoomEvent('dive', { wx, wy });
