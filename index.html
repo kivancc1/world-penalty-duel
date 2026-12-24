@@ -8,6 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700;800;900&display=swap" rel="stylesheet" />
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <style>
     * {
       box-sizing: border-box;
@@ -723,9 +724,9 @@
     // 1. KOLAY YAPILANDIRMA (CONFIG) — Tüm temel oyun & denge ayarları buradadır
     // =========================================================================
     const CONFIG = {
-      VERSION: '2.3.0',
-      SUPABASE_URL: '',               // Supabase Project URL (boş bırakılırsa yerel kayıt kullanılır)
-      SUPABASE_ANON_KEY: '',          // Supabase Anon Public Key
+      VERSION: '2.4.0',
+      SUPABASE_URL: 'https://fckzrqifpcwwxsrwofew.supabase.co',
+      SUPABASE_ANON_KEY: 'sb_publishable_3CtKW6SB92-vztzJmhTXwg_iH-uwtN7',
       COUNTRY_API_ENDPOINT: '/api/country',
       MATCH_SHOTS: 5,                 // Option B: 5 şut (4+ Şutör, 3 Beraberlik, <=2 Kaleci)
       MATCHMAKING_TIMEOUT_MS: 8000,   // 8 saniye içinde insan bulunamazsa dengeli AI devreye girer
@@ -1043,12 +1044,55 @@
       const SUPABASE_SERVICE = {
         url: '',
         key: '',
+        client: null,
         connected: false,
+        roomChannel: null,
         init(cfg) {
           this.url = (cfg && cfg.url ? cfg.url.trim().replace(/\/+$/, '') : '');
           this.key = (cfg && cfg.anonKey ? cfg.anonKey.trim() : '');
           this.connected = Boolean(this.url.startsWith('https://') && this.key.length > 15);
+          if (this.connected && window.supabase && typeof window.supabase.createClient === 'function') {
+            try {
+              this.client = window.supabase.createClient(this.url, this.key);
+            } catch (e) { this.client = null; }
+          }
           return this.connected;
+        },
+        joinRoom(code, onReady, onShot, onDive, onEmote) {
+          this.leaveRoom();
+          if (!this.client) return false;
+          const ch = this.client.channel(`wpd_room_${code}`, { config: { broadcast: { self: false } } });
+          ch.on('broadcast', { event: 'ready' }, ({ payload }) => onReady && onReady(payload));
+          ch.on('broadcast', { event: 'shot' }, ({ payload }) => onShot && onShot(payload));
+          ch.on('broadcast', { event: 'dive' }, ({ payload }) => onDive && onDive(payload));
+          ch.on('broadcast', { event: 'emote' }, ({ payload }) => onEmote && onEmote(payload));
+          ch.subscribe((status) => {
+            if (status === 'SUBSCRIBED') {
+              ch.send({
+                type: 'broadcast',
+                event: 'ready',
+                payload: {
+                  id: STATE.storage.anonId,
+                  country: STATE.playerCountry.code,
+                  elo: STATE.selectedRole === 'keeper' ? STATE.storage.keeper.elo : STATE.storage.shooter.elo,
+                  role: STATE.selectedRole
+                }
+              });
+            }
+          });
+          this.roomChannel = ch;
+          return true;
+        },
+        sendRoomEvent(event, payload) {
+          if (this.roomChannel) {
+            this.roomChannel.send({ type: 'broadcast', event, payload });
+          }
+        },
+        leaveRoom() {
+          if (this.roomChannel && this.client) {
+            try { this.client.removeChannel(this.roomChannel); } catch (e) {}
+          }
+          this.roomChannel = null;
         },
         headers() {
           return { 'apikey': this.key, 'Authorization': `Bearer ${this.key}`, 'Content-Type': 'application/json' };
@@ -1430,6 +1474,7 @@
         mmTimer: 0,
         roomCode: null, roomRole: 'shooter',
         opponent: getCountry('BR'), oppElo: 1200,
+        isPvP: false,
         shotIndex: 0, goals: 0, stops: 0, recap: [],
         matchStats: { maxSpeedKmh: 0, maxCurveM: 0, redirectsSaved: 0 },
         lbCat: 'overall', lbSearch: '', selectedDetailCode: null,
@@ -1960,20 +2005,63 @@
       // =========================================================================
       const GAME = {
         goLobby() {
-          AUDIO.click(); STATE.mode = 'LOBBY'; STATE.phase = 'idle'; CAMERA.setPerspective('shooter');
+          AUDIO.click();
+          SUPABASE_SERVICE.leaveRoom();
+          STATE.isPvP = false;
+          STATE.mode = 'LOBBY'; STATE.phase = 'idle'; CAMERA.setPerspective('shooter');
           this.resetBallKeeper(); UI.hideCallout(); UI.refreshLobby(); UI.updateHUD();
+        },
+        startRoomMatch(code, role) {
+          AUDIO.unlock(); AUDIO.click();
+          STATE.selectedRole = role || STATE.selectedRole;
+          STATE.role = STATE.selectedRole;
+          STATE.roomCode = code;
+          STATE.isPvP = true;
+          STATE.mode = 'MATCHMAKING';
+          STATE.phase = 'idle';
+          STATE.mmTimer = 45.0;
+          CAMERA.setPerspective('shooter');
+          this.resetBallKeeper();
+          UI.hideCallout();
+          UI.updateHUD();
+          UI.toast(`Oda ${code} bağlanıyor...`);
+          SUPABASE_SERVICE.joinRoom(
+            code,
+            (opp) => {
+              if (STATE.mode === 'MATCHMAKING') {
+                STATE.opponent = getCountry(opp.country);
+                STATE.oppElo = opp.elo || 1200;
+                this.startDuel(STATE.role, true);
+              }
+            },
+            (shot) => {
+              if (STATE.mode === 'PLAYING' && STATE.role === 'keeper') {
+                this.launchShot(shot, true);
+              }
+            },
+            (dive) => {
+              if (STATE.mode === 'PLAYING' && STATE.role === 'shooter') {
+                this.diveKeeper(dive.wx, dive.wy, true);
+              }
+            },
+            (em) => { if (em && em.emoji) UI.spawnEmote(em.emoji); }
+          );
         },
         startMatchmaking(role) {
           AUDIO.unlock(); AUDIO.click();
+          STATE.isPvP = false;
           STATE.selectedRole = role || STATE.selectedRole; STATE.role = STATE.selectedRole;
           STATE.mode = 'MATCHMAKING'; STATE.phase = 'idle'; STATE.mmTimer = CONFIG.MATCHMAKING_TIMEOUT_MS / 1000;
           CAMERA.setPerspective('shooter'); this.resetBallKeeper(); UI.hideCallout(); UI.updateHUD();
         },
-        startDuel(role) {
-          STATE.mode = 'PLAYING'; STATE.role = role;
-          STATE.opponent = AI_ENGINE.pickOpponent(STATE.playerCountry.code);
-          const myElo = role === 'keeper' ? STATE.storage.keeper.elo : STATE.storage.shooter.elo;
-          STATE.oppElo = myElo + Math.round((Math.random() - 0.5) * 80);
+        startDuel(role, isPvP = false) {
+          STATE.mode = 'PLAYING'; STATE.role = role; STATE.isPvP = isPvP;
+          if (!isPvP) {
+            STATE.opponent = AI_ENGINE.pickOpponent(STATE.playerCountry.code);
+            const myElo = role === 'keeper' ? STATE.storage.keeper.elo : STATE.storage.shooter.elo;
+            STATE.oppElo = myElo + Math.round((Math.random() - 0.5) * 80);
+          }
+          el('hud-o-badge').textContent = isPvP ? '1v1' : 'AI';
           STATE.shotIndex = 0; STATE.goals = 0; STATE.stops = 0; STATE.recap = [];
           STATE.matchStats = { maxSpeedKmh: 0, maxCurveM: 0, redirectsSaved: 0 };
           CAMERA.setPerspective(role === 'keeper' ? 'keeper' : 'shooter');
@@ -1996,11 +2084,20 @@
         beginShot() {
           this.resetBallKeeper(); UI.hideCallout(); el('hint-wrap').style.opacity = '1';
           if (STATE.mode === 'PLAYING' && STATE.role === 'shooter') { STATE.phase = 'idle'; STATE.shotClock = CONFIG.SHOT_CLOCK; STATE.lastTickSec = 3; }
-          else if (STATE.mode === 'PLAYING' && STATE.role === 'keeper') { STATE.phase = 'runup'; STATE.runup.timer = 0; STATE.runup.pendingShot = AI_ENGINE.buildShooterShot(); STATE.runup.lean = STATE.runup.pendingShot.telegraphX; }
+          else if (STATE.mode === 'PLAYING' && STATE.role === 'keeper') {
+            if (STATE.isPvP) {
+              STATE.phase = 'idle';
+            } else {
+              STATE.phase = 'runup'; STATE.runup.timer = 0; STATE.runup.pendingShot = AI_ENGINE.buildShooterShot(); STATE.runup.lean = STATE.runup.pendingShot.telegraphX;
+            }
+          }
           else STATE.phase = 'idle';
           UI.updateHUD();
         },
-        launchShot(shot) {
+        launchShot(shot, fromRemote = false) {
+          if (STATE.isPvP && !fromRemote && STATE.role === 'shooter') {
+            SUPABASE_SERVICE.sendRoomEvent('shot', shot);
+          }
           el('hint-wrap').style.opacity = '0'; STATE.phase = 'flight';
           const b = STATE.ball; b.x = 0; b.y = CONFIG.BALL_R; b.z = CONFIG.PENALTY_Z;
           let dispX = 0, dispY = 0;
@@ -2013,10 +2110,10 @@
           const kmh = Math.round(Math.hypot(b.vx, b.vy, b.vz) * 7.8);
           if (kmh > STATE.matchStats.maxSpeedKmh) STATE.matchStats.maxSpeedKmh = kmh;
           if (kmh > STATE.storage.stats.maxSpeedKmh) STATE.storage.stats.maxSpeedKmh = kmh;
-          STATE.keeper.aiReactTimer = 0.22 + Math.random() * 0.1; STATE.keeper.aiDived = false; STATE.keeper.aiRedirectUsed = false;
-          AUDIO.kick(shot.power, Math.abs(shot.spinX));
-        },
-        diveKeeper(wx, wy) {
+        diveKeeper(wx, wy, fromRemote = false) {
+          if (STATE.isPvP && !fromRemote && STATE.role === 'keeper') {
+            SUPABASE_SERVICE.sendRoomEvent('dive', { wx, wy });
+          }
           const k = STATE.keeper;
           const cx = Math.max(-CONFIG.HALF_GOAL_W + 0.25, Math.min(CONFIG.HALF_GOAL_W - 0.25, wx));
           const cy = Math.max(0.45, Math.min(CONFIG.GOAL_H - 0.15, wy));
@@ -2242,11 +2339,26 @@
         AUDIO.click(); if (!STATE.roomCode) STATE.roomCode = Math.random().toString(36).slice(2, 8).toUpperCase();
         el('room-code-display').textContent = STATE.roomCode; el('friend-modal').classList.remove('hidden');
       });
-      el('copy-room-btn').addEventListener('click', () => UI.copy(`${location.origin}${location.pathname}?room=${STATE.roomCode}`));
+      el('copy-room-btn').addEventListener('click', () => {
+        UI.copy(`${location.origin}${location.pathname}?room=${STATE.roomCode}`);
+        el('friend-modal').classList.add('hidden');
+        GAME.startRoomMatch(STATE.roomCode, STATE.roomRole);
+      });
       el('join-room-btn').addEventListener('click', () => {
         const code = el('join-room-input').value.trim().toUpperCase();
         if (code.length < 4) return UI.toast('Geçerli kod gir!');
-        el('friend-modal').classList.add('hidden'); GAME.startMatchmaking(STATE.roomRole);
+        el('friend-modal').classList.add('hidden');
+        GAME.startRoomMatch(code, STATE.roomRole);
+      });
+      el('room-role-st').addEventListener('click', () => {
+        STATE.roomRole = 'shooter';
+        el('room-role-st').className = 'flex-1 rounded-lg py-1 text-[10px] font-black bg-emerald-500/30 border border-emerald-400 text-emerald-200';
+        el('room-role-gk').className = 'flex-1 rounded-lg py-1 text-[10px] font-black bg-white/5 border border-white/15 text-white/65';
+      });
+      el('room-role-gk').addEventListener('click', () => {
+        STATE.roomRole = 'keeper';
+        el('room-role-gk').className = 'flex-1 rounded-lg py-1 text-[10px] font-black bg-amber-500/30 border border-amber-400 text-amber-200';
+        el('room-role-st').className = 'flex-1 rounded-lg py-1 text-[10px] font-black bg-white/5 border border-white/15 text-white/65';
       });
       el('room-role-st').addEventListener('click', () => { STATE.roomRole = 'shooter'; });
       el('room-role-gk').addEventListener('click', () => { STATE.roomRole = 'keeper'; });
@@ -2301,11 +2413,11 @@
       el('lab-keeper-btn').addEventListener('click', () => { AUDIO.click(); STATE.lab.keeperOn = !STATE.lab.keeperOn; UI.updateHUD(); });
       el('lab-targets-btn').addEventListener('click', () => { AUDIO.click(); STATE.lab.targetsOn = !STATE.lab.targetsOn; UI.updateHUD(); });
       el('lab-risk-btn').addEventListener('click', () => { AUDIO.click(); STATE.lab.riskOn = !STATE.lab.riskOn; UI.updateHUD(); });
-      document.querySelectorAll('.emote-btn').forEach(b => b.addEventListener('click', () => { AUDIO.click(); UI.spawnEmote(b.dataset.emote); }));
-
-      // =========================================================================
-      // 14. MAIN LOOP & INIT
-      // =========================================================================
+      document.querySelectorAll('.emote-btn').forEach(b => b.addEventListener('click', () => {
+        AUDIO.click();
+        UI.spawnEmote(b.dataset.emote);
+        if (STATE.isPvP) SUPABASE_SERVICE.sendRoomEvent('emote', { emoji: b.dataset.emote });
+      }));
       let lastTs = 0;
       function update(dt) {
         if (STATE.hitStop > 0) { STATE.hitStop = Math.max(0, STATE.hitStop - dt); return; }
@@ -2337,7 +2449,7 @@
         }
         if (STATE.phase === 'flight' || STATE.phase === 'result') {
           const b = STATE.ball, k = STATE.keeper;
-          if (STATE.phase === 'flight' && ((STATE.mode === 'PLAYING' && STATE.role === 'shooter') || STATE.mode === 'MATCHMAKING' || (STATE.mode === 'FALSO' && STATE.lab.keeperOn))) {
+          if (STATE.phase === 'flight' && !STATE.isPvP && ((STATE.mode === 'PLAYING' && STATE.role === 'shooter') || STATE.mode === 'MATCHMAKING' || (STATE.mode === 'FALSO' && STATE.lab.keeperOn))) {
             k.aiReactTimer -= dt;
             if (k.aiReactTimer <= 0) {
               const tRem = Math.max(0.05, (b.z - CONFIG.KEEPER_Z) / Math.max(1, Math.abs(b.vz)));
@@ -2388,7 +2500,26 @@
       window.onload = () => {
         AUDIO.enabled = STATE.storage.soundEnabled !== false;
         CAMERA.resize(canvas); CAMERA.setPerspective('shooter');
+        if (!STATE.storage.supabase.url && CONFIG.SUPABASE_URL) {
+          STATE.storage.supabase = { url: CONFIG.SUPABASE_URL, anonKey: CONFIG.SUPABASE_ANON_KEY };
+          STORAGE.save(STATE.storage);
+        }
         SUPABASE_SERVICE.init(STATE.storage.supabase);
+        if (SUPABASE_SERVICE.connected) {
+          SUPABASE_SERVICE.fetchCountries().then(rows => {
+            if (Array.isArray(rows)) {
+              rows.forEach(r => { STATE.storage.countries[r.code] = r; });
+              STORAGE.save(STATE.storage);
+              UI.refreshLobby();
+            }
+          });
+          SUPABASE_SERVICE.fetchRecentMatches().then(rows => {
+            if (Array.isArray(rows) && rows.length > 0) {
+              STATE.storage.recentMatches = rows;
+              STORAGE.save(STATE.storage);
+            }
+          });
+        }
         UI.refreshLobby(); UI.updateHUD();
         requestAnimationFrame(loop);
 
